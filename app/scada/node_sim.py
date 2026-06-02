@@ -1,6 +1,6 @@
 import time
 import threading
-
+from datetime import datetime
 import math
 import random
 
@@ -15,7 +15,7 @@ class MotorSim:
         self.stop_condition = False
         self.run_feedback = False
         self.reset = False
-        self.set_speed = 80.0
+        self.set_speed = 0.0
         self.speed_limit_error_min = -30
         self.speed_limit_error_max = 150
         self.cmd = False
@@ -170,7 +170,7 @@ class NodeSim:
         self.Tchiller = 10.0
         self.Theater = 50.0
         self.Ts = 0.1
-        self.Tset = 32
+        self.Tset = 24
         self.Kp = 2.0
         self.Ki = 0.01
         self.Kd = 0.0
@@ -442,6 +442,7 @@ class NodeSim:
             "type": "simulation",
             "name": self.name,
             "ts": time.time(),
+            "ts_iso": datetime.now().isoformat(),
 
             "telemetry": {
                 "temp": self.Troom,

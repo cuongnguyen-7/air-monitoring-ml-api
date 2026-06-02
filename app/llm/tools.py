@@ -3,76 +3,66 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from app.scada.node_db import (
-    query_node_logs,
-    timestamp_recent,
-    timestamp_from_date,
-    count_node_logs,
+from app.scada.write_schedule_db import (
+    create_schedule,
 )
+from app.scada.node_db import (
+    count_node_logs,
+    query_node_logs,
+    timestamp_from_date,
+    timestamp_recent,
+)
+from datetime import datetime
+# This module defines the tools that the LLM can use to interact with the SCADA node system.
 
-
-# ============================================================
-# CẤU HÌNH TOOL định nghĩa các tool cho LLM.
-#
-# Mục tiêu:
-# - Đọc trạng thái realtime của node.
-# - Đọc lịch sử node từ database.
-# - Ghi actuator hợp lệ.
-# - Cài ngưỡng cảnh báo cho node.
-#
-# Quy ước:
-# - telemetry: dữ liệu cảm biến, chỉ đọc, không ghi.
-# - actuator: dữ liệu điều khiển, được phép ghi.
-# - limits: ngưỡng cảnh báo, được phép cập nhật.
-# ============================================================
-
-# ============================================================
-# GIỚI HẠN CHỐNG TỐN TOKEN
-# ============================================================
-# Không cho phép hỏi tất cả node cùng lúc vì hệ thống có thể có vài trăm node.
-# Muốn đọc realtime hoặc lịch sử thì bắt buộc phải chỉ rõ 1 gateway và 1 node.
+# User must specify exactly one gateway and one node.
+# - Không cho phép hỏi tất cả node cùng lúc.
+# - Lý do hệ thống có thể có vài trăm node, response sẽ rất lớn và tốn token.
+# - Vì vậy mọi tool đọc realtime hoặc lịch sử đều bắt buộc có gateway + node.
 REQUIRE_ONE_NODE_MESSAGE = (
     "Bạn chỉ được hỏi cụ thể một node. "
     "Vui lòng nhập rõ gateway và node, ví dụ: gateway_01 node_01."
 )
 
-# Lịch sử mặc định trả tối đa 20 mẫu.
+# - Nếu user không yêu cầu số mẫu cụ thể thì lấy mặc định 20 mẫu.
 DEFAULT_HISTORY_LIMIT = 20
 
-# Không cho phép user lấy quá 50 mẫu trong một lần hỏi.
+# - Không cho lấy quá 50 mẫu/lần để tránh response quá dài.
 MAX_HISTORY_LIMIT = 50
 
-# Không cho hỏi recent quá 120 phút để tránh query lớn.
+
+# - Không cho hỏi kiểu "dữ liệu gần đây" quá 120 phút.
 MAX_HISTORY_RECENT_MINUTES = 120
 
-# Không cho query range quá 24 giờ trong một lần.
+# - Không cho query range quá 24 giờ/lần.
 MAX_HISTORY_RANGE_SECONDS = 24 * 60 * 60
 
 
-# Các actuator được phép điều khiển.
+# ============================================================
+# VALID FIELDS
+# ============================================================
+
+# Actuators that the LLM is allowed to write.
+# - Chỉ các trường trong danh sách này mới được ghi.
+# - Telemetry tuyệt đối không được ghi vì đó là dữ liệu cảm biến.
+# - relay1, relay2 chỉ nhận 0/1.
+# - motor PWM chỉ nhận 0..100.
 VALID_ACTUATORS = {
     "relay1": {"type": "int", "min": 0, "max": 1},
     "relay2": {"type": "int", "min": 0, "max": 1},
-    "motor1_pwm": {"type": "int", "min": 0, "max": 1000},
-    "motor2_pwm": {"type": "int", "min": 0, "max": 1000},
-    "mode": {"type": "int", "min": 0, "max": 1},
+    "motor1_pwm": {"type": "int", "min": 0, "max": 100},
+    "motor2_pwm": {"type": "int", "min": 0, "max": 100},
 }
 
-
-# Các cảm biến được phép cài ngưỡng.
-VALID_LIMIT_SENSORS = {
-    "temp",
-    "hum",
-    "co",
-    "pm1",
-    "pm25",
-    "pm10",
-    "rssi",
-    "snr",
-}
-
-
-# Các nhóm dữ liệu có thể lấy khi đọc realtime node.
+# Sections that can be returned when reading realtime node data.
+# - all: lấy toàn bộ dữ liệu node.
+# - telemetry: dữ liệu cảm biến.
+# - actuator: trạng thái relay/motor.
+# - meta: trạng thái phụ như alive, warning, timestamp.
+# - limits: ngưỡng cảnh báo.
+# - alerts: danh sách cảnh báo.
+# - air_quality: AQI/fuzzy.
+# - ml_prediction: kết quả dự đoán ML.
 VALID_NODE_SECTIONS = {
     "all",
     "telemetry",
@@ -84,19 +74,15 @@ VALID_NODE_SECTIONS = {
     "ml_prediction",
 }
 
-
-# ============================================================
-# SCHEMA CHO LLM FUNCTION CALLING
-# ============================================================
-
 tools = [
     {
         "type": "function",
         "name": "get_node_schema",
         "description": (
-            "Trả về mô tả ngắn gọn cấu trúc node. "
-            "Dùng khi cần biết node có telemetry, actuator, limits, alerts, AQI, ML prediction. "
-            "Tool này chỉ đọc."
+            "Return a short description of the node structure. "
+            "Use this when the user asks what data a node has: telemetry, "
+            "actuator, limits, alerts, AQI, or ML prediction. "
+            "This tool is read-only."
         ),
         "parameters": {
             "type": "object",
@@ -107,30 +93,30 @@ tools = [
         "type": "function",
         "name": "get_realtime_nodes",
         "description": (
-            "Lấy trạng thái realtime của một node cụ thể. "
-            "Bắt buộc phải có gateway và node. "
-            "Không được dùng tool này để lấy tất cả node cùng lúc vì dữ liệu rất lớn. "
-            "Tool này chỉ đọc."
+            "Read realtime data from one specific node. "
+            "gateway and node are required. "
+            "Do not use this tool to read all nodes at once because the data can be very large. "
+            "This tool is read-only."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "gateway": {
                     "type": "string",
-                    "description": "Tên gateway bắt buộc.",
+                    "description": "Required gateway name.",
                 },
                 "node": {
                     "type": "string",
-                    "description": "Tên node bắt buộc.",
+                    "description": "Required node name.",
                 },
                 "section": {
                     "type": "string",
                     "enum": list(VALID_NODE_SECTIONS),
                     "description": (
-                        "Nhóm dữ liệu cần lấy. "
-                        "all = toàn bộ; telemetry = cảm biến; actuator = relay/motor/mode; "
-                        "meta = trạng thái phụ; limits = ngưỡng; alerts = cảnh báo; "
-                        "air_quality = AQI/fuzzy; ml_prediction = dự đoán ML."
+                        "Data section to read. "
+                        "all = full node; telemetry = sensor data; actuator = relay/motor; "
+                        "meta = status metadata; limits = warning limits; alerts = alarms; "
+                        "air_quality = AQI/fuzzy; ml_prediction = ML result."
                     ),
                 },
             },
@@ -141,57 +127,63 @@ tools = [
         "type": "function",
         "name": "analyze_node_history",
         "description": (
-            "Đọc lịch sử database của một node cụ thể. "
-            "Bắt buộc phải có gateway và node. "
-            "Không được lấy lịch sử của tất cả node cùng lúc. "
-            f"limit mặc định là {DEFAULT_HISTORY_LIMIT}, tối đa là {MAX_HISTORY_LIMIT}. "
-            "Tool này chỉ đọc."
+            "Read database history from one specific node. "
+            "gateway and node are required. "
+            "Do not read history from all nodes at once. "
+            f"Default limit is {DEFAULT_HISTORY_LIMIT}, maximum limit is {MAX_HISTORY_LIMIT}. "
+            "This tool is read-only."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "gateway": {
                     "type": "string",
-                    "description": "Tên gateway bắt buộc.",
+                    "description": "Required gateway name.",
                 },
                 "node": {
                     "type": "string",
-                    "description": "Tên node bắt buộc.",
+                    "description": "Required node name.",
                 },
                 "type_": {
                     "type": "string",
                     "enum": ["real", "simulation"],
-                    "description": "Loại node. Mặc định real.",
+                    "description": "Node type. Default is real.",
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["latest", "recent", "date", "range", "count"],
                     "description": (
-                        "latest = mẫu mới nhất; recent = dữ liệu vài phút gần đây; "
-                        "date = dữ liệu theo ngày YYYY-MM-DD; "
-                        "range = dữ liệu theo start_ts/end_ts; "
-                        "count = đếm số log của node cụ thể."
+                        "latest = latest sample; recent = last N minutes; "
+                        "date = data from date YYYY-MM-DD; "
+                        "range = data from start_ts to end_ts; "
+                        "count = count logs for the specified node."
                     ),
                 },
                 "minutes": {
                     "type": "number",
-                    "description": f"Số phút gần đây khi mode=recent. Tối đa {MAX_HISTORY_RECENT_MINUTES} phút.",
+                    "description": (
+                        f"Number of recent minutes when mode=recent. "
+                        f"Maximum is {MAX_HISTORY_RECENT_MINUTES}."
+                    ),
                 },
                 "date": {
                     "type": "string",
-                    "description": "Ngày dạng YYYY-MM-DD khi mode=date.",
+                    "description": "Date in YYYY-MM-DD format when mode=date.",
                 },
                 "start_ts": {
                     "type": "number",
-                    "description": "Timestamp bắt đầu khi mode=range.",
+                    "description": "Start Unix timestamp when mode=range.",
                 },
                 "end_ts": {
                     "type": "number",
-                    "description": "Timestamp kết thúc khi mode=range.",
+                    "description": "End Unix timestamp when mode=range.",
                 },
                 "limit": {
                     "type": "integer",
-                    "description": f"Số dòng tối đa trả về. Mặc định {DEFAULT_HISTORY_LIMIT}, tối đa {MAX_HISTORY_LIMIT}.",
+                    "description": (
+                        f"Maximum rows returned. Default is {DEFAULT_HISTORY_LIMIT}, "
+                        f"maximum is {MAX_HISTORY_LIMIT}."
+                    ),
                 },
             },
             "required": ["gateway", "node", "mode"],
@@ -201,28 +193,28 @@ tools = [
         "type": "function",
         "name": "write_node_actuator",
         "description": (
-            "Điều khiển actuator của node. "
-            "Chỉ dùng khi người dùng yêu cầu bật/tắt relay, power hoặc đổi PWM motor. "
-            "Không dùng tool này để sửa telemetry."
+            "Write actuator value to a node. "
+            "Only use this when the user asks to turn relay on/off or change motor PWM. "
+            "Do not use this tool to modify telemetry."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "gateway": {
                     "type": "string",
-                    "description": "Gateway chứa node.",
+                    "description": "Gateway that contains the node.",
                 },
                 "node": {
                     "type": "string",
-                    "description": "Node cần điều khiển.",
+                    "description": "Target node name.",
                 },
                 "actuator": {
                     "type": "string",
                     "enum": list(VALID_ACTUATORS.keys()),
-                    "description": "Actuator cần ghi.",
+                    "description": "Actuator field to write.",
                 },
                 "value": {
-                    "description": "Giá trị cần ghi.",
+                    "description": "Value to write.",
                 },
             },
             "required": ["gateway", "node", "actuator", "value"],
@@ -230,53 +222,571 @@ tools = [
     },
     {
         "type": "function",
-        "name": "set_node_limit",
+        "name": "write_sim_node",
         "description": (
-            "Cài ngưỡng cảnh báo cho node. "
-            "Dùng khi người dùng yêu cầu đổi min/max của temp, hum, co, pm1, pm25, pm10, rssi, snr."
+            "Write simulation node parameters. "
+            "Only for simulation nodes in gateway_02 or gateway_03. "
+    
+            "Supported tags:\n"
+            "- TSET\n"
+    
+            "- HEATER_FAN/MODE\n"
+            "- HEATER_FAN/START\n"
+            "- HEATER_FAN/STOP\n"
+            "- HEATER_FAN/RESET\n"
+            "- HEATER_FAN/SET_SPEED\n"
+    
+            "- CHILLER_FAN/MODE\n"
+            "- CHILLER_FAN/START\n"
+            "- CHILLER_FAN/STOP\n"
+            "- CHILLER_FAN/RESET\n"
+            "- CHILLER_FAN/SET_SPEED"
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "gateway": {"type": "string"},
+                "node": {"type": "string"},
+                "tag": {"type": "string"},
+                "value": {}
+            },
+            "required": [
+                "gateway",
+                "node",
+                "tag",
+                "value"
+            ]
+        }
+    },
+    {
+        "type": "function",
+        "name": "create_write_schedule",
+        "description": (
+            "Create a write schedule for real or simulation nodes. "
+            "IMPORTANT:\n"
+            "- Always use a future datetime."
+            "- Never create schedules in the past."
+            "- Use the current date and time as reference."
+            "- run_at MUST be a full ISO datetime.\n"
+            "- Do NOT use '07:00', '7am', '7h sáng', 'tomorrow morning'.\n"
+            "- Always convert natural language time into ISO datetime.\n"
+            "- Use Asia/Ho_Chi_Minh timezone (+07:00).\n"
+    
+            "Examples:\n"
+            "- 7h sáng ngày mai -> 2026-06-02T07:00:00+07:00\n"
+            "- 18h hôm nay -> 2026-06-01T18:00:00+07:00\n"
+            "- 22h30 tối nay -> 2026-06-01T22:30:00+07:00\n"
+            "Real node writable fields:\n"
+            "- relay1\n"
+            "- relay2\n"
+            "- motor1_pwm\n"
+            "- motor2_pwm\n"
+    
+            "Simulation writable fields:\n"
+            "- TSET\n"
+            "- HEATER_FAN/MODE\n"
+            "- HEATER_FAN/START\n"
+            "- HEATER_FAN/STOP\n"
+            "- HEATER_FAN/RESET\n"
+            "- HEATER_FAN/SET_SPEED\n"
+            "- CHILLER_FAN/MODE\n"
+            "- CHILLER_FAN/START\n"
+            "- CHILLER_FAN/STOP\n"
+            "- CHILLER_FAN/RESET\n"
+            "- CHILLER_FAN/SET_SPEED"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "type_": {
+                    "type": "string"
+                },
                 "gateway": {
-                    "type": "string",
-                    "description": "Gateway chứa node.",
+                    "type": "string"
                 },
                 "node": {
-                    "type": "string",
-                    "description": "Node cần cài ngưỡng.",
+                    "type": "string"
                 },
-                "sensor": {
-                    "type": "string",
-                    "enum": list(VALID_LIMIT_SENSORS),
-                    "description": "Cảm biến cần cài ngưỡng.",
+                "tag": {
+                    "type": "string"
                 },
-                "min_value": {
-                    "type": "number",
-                    "description": "Giá trị nhỏ nhất.",
+                "value": {},
+                "run_at": {
+                    "type": "string"
                 },
-                "max_value": {
-                    "type": "number",
-                    "description": "Giá trị lớn nhất.",
-                },
+                "daily": {
+                    "type": "boolean"
+                }
             },
-            "required": ["gateway", "node", "sensor", "min_value", "max_value"],
-        },
+            "required": [
+                "type_",
+                "gateway",
+                "node",
+                "tag",
+                "value",
+                "run_at"
+            ]
+        }
     },
 ]
 
 
+
+# HELPER FUNCTIONS
+def _normalize_gateway_node(
+    gateway: Optional[str],
+    node: Optional[str],
+) -> tuple[str, str, Optional[Dict[str, Any]]]:
+    gateway_name = str(gateway or "").strip()
+    node_name = str(node or "").strip()
+
+    if gateway_name and node_name:
+        return gateway_name, node_name, None
+
+    error = {
+        "status": "error",
+        "message": REQUIRE_ONE_NODE_MESSAGE,
+        "required": ["gateway", "node"],
+        "example": {
+            "gateway": "gateway_01",
+            "node": "node_01",
+        },
+    }
+
+    return gateway_name, node_name, error
+
+
+def _iter_gateway_groups(system: Any):
+
+    gateway_groups = [
+        (getattr(system, "gateways", None), "real"),
+        (getattr(system, "gateways_sim", None), "simulation"),
+    ]
+
+    for gateways, node_type in gateway_groups:
+        if gateways is None:
+            continue
+
+        if isinstance(gateways, dict):
+            gateway_items = gateways.items()
+        else:
+            gateway_items = [
+                (getattr(gw, "name", ""), gw)
+                for gw in gateways
+            ]
+
+        for gateway_key, gateway_obj in gateway_items:
+            gateway_name = getattr(gateway_obj, "name", None) or gateway_key
+            yield gateway_name, gateway_obj, node_type
+
+
+def _iter_nodes(gateway_obj: Any):
+    nodes = getattr(gateway_obj, "nodes", None)
+
+    if nodes is None:
+        return
+
+    if isinstance(nodes, dict):
+        node_items = nodes.items()
+    else:
+        node_items = [
+            (getattr(node_obj, "name", ""), node_obj)
+            for node_obj in nodes
+        ]
+
+    for node_key, node_obj in node_items:
+        node_name = getattr(node_obj, "name", None) or node_key
+        yield node_name, node_obj
+
+
+def _node_to_dict(
+    node_obj: Any,
+    gateway_name: str,
+    node_name: str,
+    node_type: str,
+) -> Dict[str, Any]:
+    if hasattr(node_obj, "to_dict") and callable(node_obj.to_dict):
+        data = node_obj.to_dict()
+    else:
+        data = {
+            "type": node_type,
+            "name": node_name,
+            "telemetry": {
+                "temp": getattr(node_obj, "temp", None),
+                "hum": getattr(node_obj, "hum", None),
+                "co": getattr(node_obj, "co", None),
+                "pm1": getattr(node_obj, "pm1", None),
+                "pm25": getattr(node_obj, "pm25", None),
+                "pm10": getattr(node_obj, "pm10", None),
+                "rssi": getattr(node_obj, "rssi", None),
+                "snr": getattr(node_obj, "snr", None),
+            },
+            "actuator": {
+                "relay1": getattr(node_obj, "relay1", None),
+                "relay2": getattr(node_obj, "relay2", None),
+                "motor1_pwm": getattr(node_obj, "motor1_pwm", None),
+                "motor2_pwm": getattr(node_obj, "motor2_pwm", None),
+            },
+            "meta": {
+                "seq": getattr(node_obj, "seq", None),
+                "update_flag": getattr(node_obj, "update_flag", None),
+                "last_update": getattr(node_obj, "last_update", None),
+                "warning": getattr(node_obj, "warning", None),
+                "alive": getattr(node_obj, "alive", None),
+            },
+            "limits": {
+                "temp": {
+                    "min": getattr(node_obj, "limit_temp_min", None),
+                    "max": getattr(node_obj, "limit_temp_max", None),
+                },
+                "hum": {
+                    "min": getattr(node_obj, "limit_hum_min", None),
+                    "max": getattr(node_obj, "limit_hum_max", None),
+                },
+                "co": {
+                    "min": getattr(node_obj, "limit_co_min", None),
+                    "max": getattr(node_obj, "limit_co_max", None),
+                },
+                "pm1": {
+                    "min": getattr(node_obj, "limit_pm1_min", None),
+                    "max": getattr(node_obj, "limit_pm1_max", None),
+                },
+                "pm25": {
+                    "min": getattr(node_obj, "limit_pm25_min", None),
+                    "max": getattr(node_obj, "limit_pm25_max", None),
+                },
+                "pm10": {
+                    "min": getattr(node_obj, "limit_pm10_min", None),
+                    "max": getattr(node_obj, "limit_pm10_max", None),
+                },
+                "rssi": {
+                    "min": getattr(node_obj, "limit_rssi_min", None),
+                    "max": getattr(node_obj, "limit_rssi_max", None),
+                },
+                "snr": {
+                    "min": getattr(node_obj, "limit_snr_min", None),
+                    "max": getattr(node_obj, "limit_snr_max", None),
+                },
+            },
+        }
+    data["gateway"] = gateway_name
+    data["node"] = node_name
+    data.setdefault("name", node_name)
+    data.setdefault("type", node_type)
+    return data
+
+def _filter_node_section(data: Dict[str, Any], section: str) -> Dict[str, Any]:
+    if section == "all":
+        return data
+
+    return {
+        "gateway": data.get("gateway"),
+        "node": data.get("node"),
+        "type": data.get("type"),
+        "name": data.get("name"),
+        "ts": data.get("ts"),
+        section: data.get(section),
+    }
+
+
+def _normalize_history_limit(limit: Any) -> tuple[int, Optional[Dict[str, Any]]]:
+    try:
+        normalized_limit = int(limit or DEFAULT_HISTORY_LIMIT)
+    except (TypeError, ValueError):
+        normalized_limit = DEFAULT_HISTORY_LIMIT
+
+    if normalized_limit < 1:
+        normalized_limit = DEFAULT_HISTORY_LIMIT
+
+    if normalized_limit <= MAX_HISTORY_LIMIT:
+        return normalized_limit, None
+
+    error = {
+        "status": "error",
+        "message": (
+            f"Limit quá lớn. "
+            f"Mỗi lần chỉ được lấy tối đa {MAX_HISTORY_LIMIT} mẫu dữ liệu."
+        ),
+        "max_limit": MAX_HISTORY_LIMIT,
+        "current_limit": normalized_limit,
+    }
+
+    return normalized_limit, error
+
+
+def _normalize_node_type(type_: str) -> tuple[str, Optional[Dict[str, Any]]]:
+
+    node_type = str(type_ or "real").strip().lower()
+
+    if node_type == "sim":
+        node_type = "simulation"
+
+    if node_type in {"real", "simulation"}:
+        return node_type, None
+
+    return node_type, {
+        "status": "error",
+        "message": "type_ must be 'real' or 'simulation'",
+    }
+
+def _get_history_time_window(
+    mode: str,
+    minutes: Optional[float],
+    date: Optional[str],
+    start_ts: Optional[float],
+    end_ts: Optional[float],
+) -> tuple[Optional[float], Optional[float], Optional[Dict[str, Any]]]:
+    """
+    Convert history mode into start/end timestamps.
+    - latest: không cần start_ts/end_ts.
+    - recent: tính khoảng thời gian từ N phút gần đây.
+    - date: tính timestamp theo ngày YYYY-MM-DD.
+    - range: dùng start_ts/end_ts user truyền vào.
+    """
+
+    if mode == "latest":
+        return None, None, None
+
+    if mode == "recent":
+        try:
+            minutes_value = int(minutes or 10)
+        except (TypeError, ValueError):
+            minutes_value = 10
+
+        if minutes_value < 1:
+            minutes_value = 10
+
+        if minutes_value > MAX_HISTORY_RECENT_MINUTES:
+            return None, None, {
+                "status": "error",
+                "message": (
+                    f"Khoảng recent quá lớn. "
+                    f"Mỗi lần chỉ được hỏi tối đa {MAX_HISTORY_RECENT_MINUTES} phút gần đây."
+                ),
+                "max_minutes": MAX_HISTORY_RECENT_MINUTES,
+                "current_minutes": minutes_value,
+            }
+
+        recent_start_ts, recent_end_ts = timestamp_recent(minutes_value)
+        return recent_start_ts, recent_end_ts, None
+
+    if mode == "date":
+        if not date:
+            return None, None, {
+                "status": "error",
+                "message": "date is required when mode='date'",
+            }
+
+        date_start_ts, date_end_ts = timestamp_from_date(date)
+        return date_start_ts, date_end_ts, None
+
+    if mode == "range":
+        if start_ts is None or end_ts is None:
+            return None, None, {
+                "status": "error",
+                "message": "start_ts and end_ts are required when mode='range'",
+            }
+
+        try:
+            range_start_ts = float(start_ts)
+            range_end_ts = float(end_ts)
+        except (TypeError, ValueError):
+            return None, None, {
+                "status": "error",
+                "message": "start_ts and end_ts must be numbers",
+            }
+
+        if range_end_ts <= range_start_ts:
+            return None, None, {
+                "status": "error",
+                "message": "end_ts must be greater than start_ts",
+            }
+
+        if range_end_ts - range_start_ts > MAX_HISTORY_RANGE_SECONDS:
+            return None, None, {
+                "status": "error",
+                "message": (
+                    "Khoảng thời gian quá lớn. "
+                    "Mỗi lần chỉ được hỏi tối đa 24 giờ dữ liệu."
+                ),
+                "max_range_seconds": MAX_HISTORY_RANGE_SECONDS,
+                "current_range_seconds": range_end_ts - range_start_ts,
+            }
+
+        return range_start_ts, range_end_ts, None
+
+    return None, None, {
+        "status": "error",
+        "message": f"Invalid mode '{mode}'",
+    }
+
+
+def _compact_history_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    data = row.get("data", {}) or {}
+    telemetry = data.get("telemetry", {}) or {}
+    actuator = data.get("actuator", {}) or {}
+    meta = data.get("meta", {}) or {}
+    air_quality = data.get("air_quality", {}) or {}
+    ml_prediction = data.get("ml_prediction", {}) or {}
+
+    return {
+        "id": row.get("id"),
+        "gateway": row.get("gateway"),
+        "node": row.get("node"),
+        "type": row.get("type"),
+        "ts": row.get("ts"),
+        "ts_iso": row.get("ts_iso"),
+        "telemetry": telemetry,
+        "actuator": actuator,
+        "meta": {
+            "warning": meta.get("warning"),
+            "alive": meta.get("alive"),
+        },
+        "air_quality": {
+            "aqi": air_quality.get("aqi"),
+            "status": air_quality.get("status"),
+            "comfort": air_quality.get("comfort"),
+        },
+        "ml_prediction": {
+            "available": ml_prediction.get("available"),
+            "status": ml_prediction.get("status"),
+            "summary": ml_prediction.get("summary"),
+            "model": ml_prediction.get("model"),
+            "risk_level": ml_prediction.get("risk_level"),
+            "anomaly": ml_prediction.get("anomaly"),
+            "items": ml_prediction.get("items", []),
+        },
+    }
+
+
+def _find_gateway(system: Any, gateway: str) -> Optional[Any]:
+    for gateway_name, gateway_obj, _node_type in _iter_gateway_groups(system):
+        if gateway_name == gateway:
+            return gateway_obj
+
+    return None
+
+def _find_node(gateway_obj: Any, node: str) -> Optional[Any]:
+    """
+    Find one node object inside a gateway.
+
+    - Dùng chung cho tool ghi actuator.
+    - Nếu gateway.nodes là dict thì tìm theo key.
+    - Nếu gateway.nodes là list thì tìm theo node.name.
+    """
+
+    for node_name, node_obj in _iter_nodes(gateway_obj):
+        if node_name == node:
+            return node_obj
+
+    return None
+
+
+def _normalize_actuator_value(actuator: str, value: Any) -> tuple[Any, Optional[Dict[str, Any]]]:
+    spec = VALID_ACTUATORS.get(actuator)
+
+    if spec is None:
+        return None, {
+            "status": "error",
+            "message": f"Invalid actuator '{actuator}'",
+        }
+
+    if spec["type"] == "bool":
+        if isinstance(value, bool):
+            value_checked = value
+        elif isinstance(value, (int, float)):
+            value_checked = value != 0
+        elif isinstance(value, str):
+            value_checked = value.strip().lower() in {
+                "1",
+                "true",
+                "on",
+                "yes",
+                "enable",
+                "enabled",
+            }
+        else:
+            value_checked = bool(value)
+
+        return value_checked, None
+
+    try:
+        value_checked = int(value)
+    except (TypeError, ValueError):
+        return None, {
+            "status": "error",
+            "message": f"Invalid value for {actuator}",
+        }
+
+    min_v = spec["min"]
+    max_v = spec["max"]
+
+    if not (min_v <= value_checked <= max_v):
+        return None, {
+            "status": "error",
+            "message": f"{actuator} must be in range {min_v}..{max_v}",
+        }
+
+    return value_checked, None
+
+
+def _dispatch_actuator_command(
+    gateway_obj: Any,
+    node: str,
+    actuator: str,
+    value: Any,
+) -> Dict[str, Any]:
+
+    dispatch = {
+        "dispatch": "local_only",
+        "reason": "gateway command method not found",
+    }
+
+    command_methods = [
+        ("write", (f"{node}/{actuator}", value)),
+        ("write_node", (node, actuator, value)),
+        ("send_cmd", (node, actuator, value)),
+        ("publish_cmd", (node, actuator, value)),
+        ("publish_node_cmd", (node, actuator, value)),
+    ]
+
+    for method_name, args in command_methods:
+        method = getattr(gateway_obj, method_name, None)
+
+        if not callable(method):
+            continue
+
+        try:
+            method(*args)
+            return {
+                "dispatch": "gateway",
+                "method": method_name,
+            }
+
+        except TypeError:
+            continue
+
+        except Exception as exc:
+            return {
+                "dispatch": "failed",
+                "method": method_name,
+                "error": str(exc),
+            }
+
+    return dispatch
+
+
 # ============================================================
-# TOOL 1: TRẢ VỀ SCHEMA NODE
-# ============================================================
+# TOOL 1: GET NODE SCHEMA
 
 def get_node_schema() -> Dict[str, Any]:
     """
-    Trả về mô tả ngắn gọn cấu trúc node.
-    Hàm này không đọc gateway/node thật.
-    Chỉ dùng để LLM hiểu hệ thống có những nhóm dữ liệu nào.
-    """
+    Return a short description of the node structure.
 
+    - Tool này không đọc node thật.
+    - Chỉ dùng để LLM hiểu hệ thống có những nhóm dữ liệu nào.
+    - Đây là tool read-only.
+    """
     return {
         "status": "ok",
         "system": "node_air_quality_monitoring",
@@ -293,15 +803,12 @@ def get_node_schema() -> Dict[str, Any]:
         "actuator": {
             "relay1": "0/1",
             "relay2": "0/1",
-            "motor1_pwm": "0..1000",
-            "motor2_pwm": "0..1000",
-            "power": "true/false",
+            "motor1_pwm": "0..100",
+            "motor2_pwm": "0..100",
         },
         "meta": [
             "alive",
             "warning",
-            "seq",
-            "update_flag",
             "ts_unix",
         ],
         "limits": [
@@ -330,10 +837,7 @@ def get_node_schema() -> Dict[str, Any]:
         "rule": "Only write actuator or limit fields. Never write telemetry.",
     }
 
-
-# ============================================================
-# TOOL 2: LẤY REALTIME NODE
-# ============================================================
+# TOOL 2: GET REALTIME NODE DATA
 
 def get_realtime_nodes(
     system: Any,
@@ -342,203 +846,51 @@ def get_realtime_nodes(
     section: str = "all",
 ) -> Dict[str, Any]:
     """
-    Lấy dữ liệu realtime của node.
+    Read realtime data from one specific node.
 
-    Tham số:
-    - system: object chính đang chứa gateways và gateways_sim.
-    - gateway: tên gateway cần lọc, có thể bỏ trống.
-    - node: tên node cần lọc, có thể bỏ trống.
-    - section: nhóm dữ liệu cần lấy.
-
-    Cách lấy dữ liệu:
-    - system.gateways: nhóm node real.
-    - system.gateways_sim: nhóm node simulation.
-    - mỗi gateway có gw.nodes.
-    - gw.nodes có thể là dict hoặc list.
-
-    Hàm này tự gộp toàn bộ logic duyệt gateway/node,
-    không dùng hàm phụ bên ngoài.
+    Flow tiếng Việt:
+    1. Chuẩn hóa gateway/node.
+    2. Kiểm tra bắt buộc phải có gateway + node.
+    3. Chuẩn hóa section.
+    4. Duyệt cả gateway thật và gateway mô phỏng.
+    5. Tìm đúng gateway và node.
+    6. Convert node object thành dict.
+    7. Nếu user chỉ yêu cầu 1 section thì lọc gọn response.
+    8. Nếu không tìm thấy thì trả lỗi rõ ràng.
     """
-    # Bắt buộc chỉ định 1 gateway và 1 node.
-    # Không cho phép lấy tất cả node vì có thể có vài trăm node, rất tốn token.
-    gateway = str(gateway or "").strip()
-    node = str(node or "").strip()
 
-    if not gateway or not node:
-        return {
-            "status": "error",
-            "message": REQUIRE_ONE_NODE_MESSAGE,
-            "required": ["gateway", "node"],
-            "example": {
-                "gateway": "gateway_01",
-                "node": "node_01",
-            },
-        }
+    gateway, node, error = _normalize_gateway_node(gateway, node)
+    if error is not None:
+        return error
 
-    # Chuẩn hóa section.
     section = section or "all"
     if section not in VALID_NODE_SECTIONS:
         section = "all"
 
     result = []
 
-    # Gom 2 nhóm gateway:
-    # - real
-    # - simulation
-    gateway_groups = [
-        (getattr(system, "gateways", None), "real"),
-        (getattr(system, "gateways_sim", None), "simulation"),
-    ]
-
-    # Duyệt từng nhóm gateway.
-    for gateways, node_type in gateway_groups:
-        if gateways is None:
+    for gateway_name, gateway_obj, node_type in _iter_gateway_groups(system):
+        if gateway_name != gateway:
             continue
 
-        # gateways có thể là dict hoặc list.
-        if isinstance(gateways, dict):
-            gateway_items = gateways.items()
-        else:
-            gateway_items = []
-
-            for gw in gateways:
-                gw_name = getattr(gw, "name", "")
-                gateway_items.append((gw_name, gw))
-
-        # Duyệt từng gateway.
-        for gw_name, gw_obj in gateway_items:
-            # Nếu object gateway có .name thì ưu tiên .name.
-            # Nếu không có .name thì dùng key trong dict.
-            real_gw_name = getattr(gw_obj, "name", None) or gw_name
-
-            # Nếu người dùng lọc gateway thì bỏ qua gateway không khớp.
-            if gateway and real_gw_name != gateway:
+        for node_name, node_obj in _iter_nodes(gateway_obj):
+            if node_name != node:
                 continue
 
-            nodes = getattr(gw_obj, "nodes", None)
-            if nodes is None:
-                continue
+            data = _node_to_dict(
+                node_obj=node_obj,
+                gateway_name=gateway_name,
+                node_name=node_name,
+                node_type=node_type,
+            )
 
-            # nodes có thể là dict hoặc list.
-            if isinstance(nodes, dict):
-                node_items = nodes.items()
-            else:
-                node_items = []
+            data = _filter_node_section(data, section)
+            result.append(data)
 
-                for node_obj in nodes:
-                    node_name = getattr(node_obj, "name", "")
-                    node_items.append((node_name, node_obj))
-
-            # Duyệt từng node.
-            for node_name, node_obj in node_items:
-                # Nếu object node có .name thì ưu tiên .name.
-                # Nếu không có .name thì dùng key trong dict.
-                real_node_name = getattr(node_obj, "name", None) or node_name
-
-                # Nếu người dùng lọc node thì bỏ qua node không khớp.
-                if node and real_node_name != node:
-                    continue
-
-                # Ưu tiên dùng to_dict nếu class Node đã có sẵn.
-                if hasattr(node_obj, "to_dict") and callable(node_obj.to_dict):
-                    data = node_obj.to_dict()
-                else:
-                    # Fallback khi node chưa có to_dict.
-                    data = {
-                        "type": node_type,
-                        "name": real_node_name,
-                        "telemetry": {
-                            "temp": getattr(node_obj, "temp", None),
-                            "hum": getattr(node_obj, "hum", None),
-                            "co": getattr(node_obj, "co", None),
-                            "pm1": getattr(node_obj, "pm1", None),
-                            "pm25": getattr(node_obj, "pm25", None),
-                            "pm10": getattr(node_obj, "pm10", None),
-                            "rssi": getattr(node_obj, "rssi", None),
-                            "snr": getattr(node_obj, "snr", None),
-                        },
-                        "actuator": {
-                            "relay1": getattr(node_obj, "relay1", None),
-                            "relay2": getattr(node_obj, "relay2", None),
-                            "motor1_pwm": getattr(node_obj, "motor1_pwm", None),
-                            "motor2_pwm": getattr(node_obj, "motor2_pwm", None),
-                            "power": getattr(node_obj, "power", None),
-                        },
-                        "meta": {
-                            "seq": getattr(node_obj, "seq", None),
-                            "update_flag": getattr(node_obj, "update_flag", None),
-                            "last_update": getattr(node_obj, "last_update", None),
-                            "warning": getattr(node_obj, "warning", None),
-                            "alive": getattr(node_obj, "alive", None),
-                        },
-                        "limits": {
-                            "temp": {
-                                "min": getattr(node_obj, "limit_temp_min", None),
-                                "max": getattr(node_obj, "limit_temp_max", None),
-                            },
-                            "hum": {
-                                "min": getattr(node_obj, "limit_hum_min", None),
-                                "max": getattr(node_obj, "limit_hum_max", None),
-                            },
-                            "co": {
-                                "min": getattr(node_obj, "limit_co_min", None),
-                                "max": getattr(node_obj, "limit_co_max", None),
-                            },
-                            "pm1": {
-                                "min": getattr(node_obj, "limit_pm1_min", None),
-                                "max": getattr(node_obj, "limit_pm1_max", None),
-                            },
-                            "pm25": {
-                                "min": getattr(node_obj, "limit_pm25_min", None),
-                                "max": getattr(node_obj, "limit_pm25_max", None),
-                            },
-                            "pm10": {
-                                "min": getattr(node_obj, "limit_pm10_min", None),
-                                "max": getattr(node_obj, "limit_pm10_max", None),
-                            },
-                            "rssi": {
-                                "min": getattr(node_obj, "limit_rssi_min", None),
-                                "max": getattr(node_obj, "limit_rssi_max", None),
-                            },
-                            "snr": {
-                                "min": getattr(node_obj, "limit_snr_min", None),
-                                "max": getattr(node_obj, "limit_snr_max", None),
-                            },
-                        },
-                    }
-
-                # Bổ sung thông tin định danh.
-                # Dù to_dict có thiếu gateway/node/type thì response vẫn đủ.
-                data["gateway"] = real_gw_name
-                data["node"] = real_node_name
-                data.setdefault("name", real_node_name)
-                data.setdefault("type", node_type)
-
-                # Nếu chỉ lấy một section thì trả gọn.
-                # Vẫn giữ gateway/node/type/name/ts để UI biết dữ liệu thuộc node nào.
-                if section != "all":
-                    data = {
-                        "gateway": data.get("gateway"),
-                        "node": data.get("node"),
-                        "type": data.get("type"),
-                        "name": data.get("name"),
-                        "ts": data.get("ts"),
-                        section: data.get(section),
-                    }
-
-                result.append(data)
-
-    # Nếu có lọc gateway/node mà không tìm thấy thì trả lỗi rõ ràng.
-    if gateway and node and not result:
+    if not result:
         return {
             "status": "error",
             "message": f"Node '{node}' not found in gateway '{gateway}'",
-        }
-
-    if gateway and not result:
-        return {
-            "status": "error",
-            "message": f"Gateway '{gateway}' not found or has no nodes",
         }
 
     return {
@@ -548,9 +900,7 @@ def get_realtime_nodes(
     }
 
 
-# ============================================================
-# TOOL 3: ĐỌC LỊCH SỬ NODE
-# ============================================================
+# TOOL 3: ANALYZE NODE HISTORY
 
 def analyze_node_history(
     gateway: Optional[str] = None,
@@ -564,73 +914,36 @@ def analyze_node_history(
     limit: int = DEFAULT_HISTORY_LIMIT,
 ) -> Dict[str, Any]:
     """
-    Đọc lịch sử database của một node cụ thể.
+    Read database history from one specific node.
 
-    Bắt buộc:
-    - gateway
-    - node
-
-    Giới hạn:
-    - limit mặc định DEFAULT_HISTORY_LIMIT.
-    - limit tối đa MAX_HISTORY_LIMIT.
-    - recent tối đa MAX_HISTORY_RECENT_MINUTES phút.
-    - range tối đa MAX_HISTORY_RANGE_SECONDS giây.
+    Flow tiếng Việt:
+    1. Chuẩn hóa gateway/node.
+    2. Kiểm tra bắt buộc phải có gateway + node.
+    3. Chuẩn hóa mode.
+    4. Chuẩn hóa limit và chặn limit quá lớn.
+    5. Chuẩn hóa type_: real/simulation.
+    6. Nếu mode=count thì chỉ đếm log.
+    7. Nếu mode cần thời gian thì tính start_ts/end_ts.
+    8. Query database.
+    9. Rút gọn từng dòng log.
+    10. Sort tăng dần theo timestamp.
+    11. Nếu mode=latest thì trả 1 dòng cuối cùng.
     """
 
-    # Bắt buộc chỉ định 1 gateway và 1 node.
-    # Không cho phép đọc lịch sử tất cả node cùng lúc.
-    gateway = str(gateway or "").strip()
-    node = str(node or "").strip()
+    gateway, node, error = _normalize_gateway_node(gateway, node)
+    if error is not None:
+        return error
 
-    if not gateway or not node:
-        return {
-            "status": "error",
-            "message": REQUIRE_ONE_NODE_MESSAGE,
-            "required": ["gateway", "node"],
-            "example": {
-                "gateway": "gateway_01",
-                "node": "node_01",
-            },
-        }
-
-    # Chuẩn hóa mode.
     mode = str(mode or "latest").strip().lower()
 
-    # Chuẩn hóa limit.
-    # Nếu user không truyền limit thì dùng DEFAULT_HISTORY_LIMIT.
-    try:
-        limit = int(limit or DEFAULT_HISTORY_LIMIT)
-    except (TypeError, ValueError):
-        limit = DEFAULT_HISTORY_LIMIT
+    limit, error = _normalize_history_limit(limit)
+    if error is not None:
+        return error
 
-    if limit < 1:
-        limit = DEFAULT_HISTORY_LIMIT
+    type_, error = _normalize_node_type(type_)
+    if error is not None:
+        return error
 
-    # Nếu limit quá lớn thì không tự cắt âm thầm.
-    # Trả lỗi để user biết phải hỏi ít dữ liệu hơn.
-    if limit > MAX_HISTORY_LIMIT:
-        return {
-            "status": "error",
-            "message": (
-                f"Limit quá lớn. "
-                f"Mỗi lần chỉ được lấy tối đa {MAX_HISTORY_LIMIT} mẫu dữ liệu."
-            ),
-            "max_limit": MAX_HISTORY_LIMIT,
-            "current_limit": limit,
-        }
-
-    # Chuẩn hóa type.
-    type_ = str(type_ or "real").strip().lower()
-    if type_ == "sim":
-        type_ = "simulation"
-
-    if type_ not in {"real", "simulation"}:
-        return {
-            "status": "error",
-            "message": "type_ must be 'real' or 'simulation'",
-        }
-
-    # mode=count chỉ đếm log của node cụ thể.
     if mode == "count":
         return {
             "status": "ok",
@@ -643,82 +956,16 @@ def analyze_node_history(
             ),
         }
 
-    # Tính khoảng thời gian cần query.
-    if mode == "recent":
-        try:
-            minutes_value = int(minutes or 10)
-        except (TypeError, ValueError):
-            minutes_value = 10
+    start_ts, end_ts, error = _get_history_time_window(
+        mode=mode,
+        minutes=minutes,
+        date=date,
+        start_ts=start_ts,
+        end_ts=end_ts,
+    )
+    if error is not None:
+        return error
 
-        if minutes_value < 1:
-            minutes_value = 10
-
-        if minutes_value > MAX_HISTORY_RECENT_MINUTES:
-            return {
-                "status": "error",
-                "message": (
-                    f"Khoảng recent quá lớn. "
-                    f"Mỗi lần chỉ được hỏi tối đa {MAX_HISTORY_RECENT_MINUTES} phút gần đây."
-                ),
-                "max_minutes": MAX_HISTORY_RECENT_MINUTES,
-                "current_minutes": minutes_value,
-            }
-
-        start_ts, end_ts = timestamp_recent(minutes_value)
-
-    elif mode == "date":
-        if not date:
-            return {
-                "status": "error",
-                "message": "date is required when mode='date'",
-            }
-
-        start_ts, end_ts = timestamp_from_date(date)
-
-    elif mode == "range":
-        if start_ts is None or end_ts is None:
-            return {
-                "status": "error",
-                "message": "start_ts and end_ts are required when mode='range'",
-            }
-
-        try:
-            start_ts = float(start_ts)
-            end_ts = float(end_ts)
-        except (TypeError, ValueError):
-            return {
-                "status": "error",
-                "message": "start_ts and end_ts must be numbers",
-            }
-
-        if end_ts <= start_ts:
-            return {
-                "status": "error",
-                "message": "end_ts must be greater than start_ts",
-            }
-
-        if end_ts - start_ts > MAX_HISTORY_RANGE_SECONDS:
-            return {
-                "status": "error",
-                "message": (
-                    "Khoảng thời gian quá lớn. "
-                    "Mỗi lần chỉ được hỏi tối đa 24 giờ dữ liệu."
-                ),
-                "max_range_seconds": MAX_HISTORY_RANGE_SECONDS,
-                "current_range_seconds": end_ts - start_ts,
-            }
-
-    elif mode == "latest":
-        start_ts = None
-        end_ts = None
-
-    else:
-        return {
-            "status": "error",
-            "message": f"Invalid mode '{mode}'",
-        }
-
-    # Query database.
     rows = query_node_logs(
         gateway=gateway,
         node=node,
@@ -728,52 +975,10 @@ def analyze_node_history(
         limit=limit,
     )
 
-    compact_rows = []
+    compact_rows = [_compact_history_row(row) for row in rows]
 
-    # Rút gọn từng dòng log.
-    for row in rows:
-        data = row.get("data", {}) or {}
-
-        telemetry = data.get("telemetry", {}) or {}
-        actuator = data.get("actuator", {}) or {}
-        meta = data.get("meta", {}) or {}
-        air_quality = data.get("air_quality", {}) or {}
-        ml_prediction = data.get("ml_prediction", {}) or {}
-
-        compact_rows.append(
-            {
-                "id": row.get("id"),
-                "gateway": row.get("gateway"),
-                "node": row.get("node"),
-                "type": row.get("type"),
-                "ts": row.get("ts"),
-                "ts_iso": row.get("ts_iso"),
-                "telemetry": telemetry,
-                "actuator": actuator,
-                "meta": {
-                    "warning": meta.get("warning"),
-                    "alive": meta.get("alive"),
-                    "seq": meta.get("seq"),
-                    "update_flag": meta.get("update_flag"),
-                },
-                "air_quality": {
-                    "aqi": air_quality.get("aqi"),
-                    "status": air_quality.get("status"),
-                    "comfort": air_quality.get("comfort"),
-                },
-                "ml_prediction": {
-                    "available": ml_prediction.get("available"),
-                    "status": ml_prediction.get("status"),
-                    "summary": ml_prediction.get("summary"),
-                    "model": ml_prediction.get("model"),
-                    "risk_level": ml_prediction.get("risk_level"),
-                    "anomaly": ml_prediction.get("anomaly"),
-                    "items": ml_prediction.get("items", []),
-                },
-            }
-        )
-
-    # Sort tăng dần theo timestamp để latest luôn là dòng cuối.
+    # - Sort tăng dần để dòng mới nhất luôn nằm cuối list.
+    # - Nhờ vậy mode=latest chỉ cần lấy compact_rows[-1].
     compact_rows.sort(key=lambda item: item.get("ts") or 0)
 
     if mode == "latest":
@@ -792,9 +997,7 @@ def analyze_node_history(
     }
 
 
-# ============================================================
-# TOOL 4: GHI ACTUATOR
-# ============================================================
+# TOOL 4: WRITE NODE ACTUATOR
 
 def write_node_actuator(
     system: Any,
@@ -804,172 +1007,50 @@ def write_node_actuator(
     value: Any,
 ) -> Dict[str, Any]:
     """
-    Ghi actuator cho node.
+    Write actuator value to one node.
 
-    Chỉ cho phép ghi:
-    - relay1
-    - relay2
-    - motor1_pwm
-    - motor2_pwm
-    - power
-
-    Không cho ghi telemetry.
+    Flow tiếng Việt:
+    1. Chuẩn hóa gateway/node/actuator.
+    2. Kiểm tra actuator có được phép ghi không.
+    3. Chuẩn hóa value và kiểm tra range.
+    4. Tìm gateway trong system.
+    5. Tìm node trong gateway.
+    6. Cập nhật local object để UI thấy trạng thái mới ngay.
+    7. Thử gửi command ra gateway nếu gateway có method phù hợp.
+    8. Trả kết quả gồm status, gateway, node, actuator, value và dispatch.
     """
 
     gateway = str(gateway).strip()
     node = str(node).strip()
     actuator = str(actuator).strip()
 
-    # Kiểm tra actuator có hợp lệ không.
-    spec = VALID_ACTUATORS.get(actuator)
-    if spec is None:
-        return {
-            "status": "error",
-            "message": f"Invalid actuator '{actuator}'",
-        }
+    value_checked, error = _normalize_actuator_value(actuator, value)
+    if error is not None:
+        return error
 
-    # Chuẩn hóa value.
-    if spec["type"] == "bool":
-        if isinstance(value, bool):
-            value_checked = value
-        elif isinstance(value, (int, float)):
-            value_checked = value != 0
-        elif isinstance(value, str):
-            value_checked = value.strip().lower() in {
-                "1",
-                "true",
-                "on",
-                "yes",
-                "enable",
-                "enabled",
-            }
-        else:
-            value_checked = bool(value)
-
-    else:
-        try:
-            value_checked = int(value)
-        except (TypeError, ValueError):
-            return {
-                "status": "error",
-                "message": f"Invalid value for {actuator}",
-            }
-
-        min_v = spec["min"]
-        max_v = spec["max"]
-
-        if not (min_v <= value_checked <= max_v):
-            return {
-                "status": "error",
-                "message": f"{actuator} must be in range {min_v}..{max_v}",
-            }
-
-    # Tìm gateway.
-    gateway_obj = None
-
-    gateway_groups = [
-        getattr(system, "gateways", None),
-        getattr(system, "gateways_sim", None),
-    ]
-
-    for gateways in gateway_groups:
-        if gateways is None:
-            continue
-
-        if isinstance(gateways, dict):
-            gateway_items = gateways.items()
-        else:
-            gateway_items = []
-
-            for gw in gateways:
-                gw_name = getattr(gw, "name", "")
-                gateway_items.append((gw_name, gw))
-
-        for gw_name, gw_obj in gateway_items:
-            real_gw_name = getattr(gw_obj, "name", None) or gw_name
-
-            if real_gw_name == gateway:
-                gateway_obj = gw_obj
-                break
-
-        if gateway_obj is not None:
-            break
-
+    gateway_obj = _find_gateway(system, gateway)
     if gateway_obj is None:
         return {
             "status": "error",
             "message": f"Gateway '{gateway}' not found",
         }
 
-    # Tìm node trong gateway.
-    node_obj = None
-    nodes = getattr(gateway_obj, "nodes", None)
-
-    if nodes is None:
-        return {
-            "status": "error",
-            "message": f"Gateway '{gateway}' has no nodes",
-        }
-
-    if isinstance(nodes, dict):
-        node_obj = nodes.get(node)
-    else:
-        for item in nodes:
-            item_name = getattr(item, "name", "")
-            if item_name == node:
-                node_obj = item
-                break
-
+    node_obj = _find_node(gateway_obj, node)
     if node_obj is None:
         return {
             "status": "error",
             "message": f"Node '{node}' not found in gateway '{gateway}'",
         }
-
-    # Cập nhật local object để UI thấy trạng thái mới ngay.
+    # - Cập nhật local object trước để UI realtime thấy thay đổi ngay.
+    # - Sau đó mới thử gửi command ra gateway thật.
     setattr(node_obj, actuator, value_checked)
 
-    # Gửi command ra gateway nếu gateway có method tương ứng.
-    # Không bắt buộc gateway phải có đủ method.
-    dispatch = {
-        "dispatch": "local_only",
-        "reason": "gateway command method not found",
-    }
-
-    command_methods = [
-        ("write", (f"{node}/{actuator}", value_checked)),
-        ("write_node", (node, actuator, value_checked)),
-        ("send_cmd", (node, actuator, value_checked)),
-        ("publish_cmd", (node, actuator, value_checked)),
-        ("publish_node_cmd", (node, actuator, value_checked)),
-    ]
-
-    for method_name, args in command_methods:
-        method = getattr(gateway_obj, method_name, None)
-
-        if not callable(method):
-            continue
-
-        try:
-            method(*args)
-            dispatch = {
-                "dispatch": "gateway",
-                "method": method_name,
-            }
-            break
-
-        except TypeError:
-            # Sai chữ ký hàm thì thử method kế tiếp.
-            continue
-
-        except Exception as exc:
-            # Có method nhưng gửi lỗi thì báo lỗi rõ.
-            dispatch = {
-                "dispatch": "failed",
-                "method": method_name,
-                "error": str(exc),
-            }
-            break
+    dispatch = _dispatch_actuator_command(
+        gateway_obj=gateway_obj,
+        node=node,
+        actuator=actuator,
+        value=value_checked,
+    )
 
     return {
         "status": "ok",
@@ -980,187 +1061,82 @@ def write_node_actuator(
         "dispatch": dispatch,
     }
 
+def write_sim_node(
+    system,
+    gateway,
+    node,
+    tag,
+    value,
+):
+    gw = _find_gateway(system, gateway)
 
-# ============================================================
-# TOOL 5: CÀI NGƯỠNG NODE
-# ============================================================
-
-def set_node_limit(
-    system: Any,
-    gateway: str,
-    node: str,
-    sensor: str,
-    min_value: float,
-    max_value: float,
-) -> Dict[str, Any]:
-    """
-    Cập nhật ngưỡng cảnh báo cho node.
-
-    Ví dụ sensor=temp thì cập nhật:
-    - limit_temp_min
-    - limit_temp_max
-
-    Sau khi cập nhật, nếu node có check_warning()
-    thì gọi lại để tính cảnh báo mới.
-    """
-
-    gateway = str(gateway).strip()
-    node = str(node).strip()
-    sensor = str(sensor).strip().lower()
-
-    # Kiểm tra sensor hợp lệ.
-    if sensor not in VALID_LIMIT_SENSORS:
+    if gw is None:
         return {
             "status": "error",
-            "message": f"Invalid limit sensor '{sensor}'",
+            "message": f"Gateway '{gateway}' not found"
         }
 
-    # Chuẩn hóa min/max.
-    try:
-        min_v = float(min_value)
-        max_v = float(max_value)
-    except (TypeError, ValueError):
-        return {
-            "status": "error",
-            "message": "min_value and max_value must be numbers",
-        }
-
-    if min_v >= max_v:
-        return {
-            "status": "error",
-            "message": "min_value must be smaller than max_value",
-        }
-
-    # Tìm gateway.
-    gateway_obj = None
-
-    gateway_groups = [
-        getattr(system, "gateways", None),
-        getattr(system, "gateways_sim", None),
-    ]
-
-    for gateways in gateway_groups:
-        if gateways is None:
-            continue
-
-        if isinstance(gateways, dict):
-            gateway_items = gateways.items()
-        else:
-            gateway_items = []
-
-            for gw in gateways:
-                gw_name = getattr(gw, "name", "")
-                gateway_items.append((gw_name, gw))
-
-        for gw_name, gw_obj in gateway_items:
-            real_gw_name = getattr(gw_obj, "name", None) or gw_name
-
-            if real_gw_name == gateway:
-                gateway_obj = gw_obj
-                break
-
-        if gateway_obj is not None:
-            break
-
-    if gateway_obj is None:
-        return {
-            "status": "error",
-            "message": f"Gateway '{gateway}' not found",
-        }
-
-    # Tìm node trong gateway.
-    node_obj = None
-    nodes = getattr(gateway_obj, "nodes", None)
-
-    if nodes is None:
-        return {
-            "status": "error",
-            "message": f"Gateway '{gateway}' has no nodes",
-        }
-
-    if isinstance(nodes, dict):
-        node_obj = nodes.get(node)
-    else:
-        for item in nodes:
-            item_name = getattr(item, "name", "")
-            if item_name == node:
-                node_obj = item
-                break
+    node_obj = _find_node(gw, node)
 
     if node_obj is None:
         return {
             "status": "error",
-            "message": f"Node '{node}' not found in gateway '{gateway}'",
+            "message": f"Node '{node}' not found"
         }
 
-    # Tạo tên field limit cần set.
-    min_attr = f"limit_{sensor}_min"
-    max_attr = f"limit_{sensor}_max"
+    try:
+        node_obj.write(tag, value)
 
-    # Cập nhật limit vào object node.
-    setattr(node_obj, min_attr, min_v)
-    setattr(node_obj, max_attr, max_v)
+        return {
+            "status": "ok",
+            "gateway": gateway,
+            "node": node,
+            "tag": tag,
+            "value": value
+        }
 
-    # Tính lại warning nếu node có method check_warning.
-    if hasattr(node_obj, "check_warning") and callable(node_obj.check_warning):
-        node_obj.check_warning()
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": str(e)
+        }
 
-    # Gửi command ra gateway nếu gateway có method tương ứng.
-    dispatch = {
-        "dispatch": "local_only",
-        "reason": "gateway command method not found",
-    }
+def create_write_schedule_tool(
+    gateway,
+    node,
+    type_,
+    tag,
+    value,
+    run_at,
+    daily=False,
+):
+    if type_ == "simulation":
+        type_ = "sim"
+    schedule = create_schedule(
+        type_=type_,
+        gateway=gateway,
+        node=node,
+        tag=tag,
+        value=value,
+        run_at_ts=datetime.fromisoformat(run_at).timestamp(),
+        run_at_iso=run_at,
+        daily=daily,
+        enabled=True,
+    )
+    print("SCHEDULE RESULT =", schedule)
 
-    command_name = f"limit_{sensor}"
-    command_value = [min_v, max_v]
-
-    command_methods = [
-        ("write", (f"{node}/{command_name}", command_value)),
-        ("write_node", (node, command_name, command_value)),
-        ("send_cmd", (node, command_name, command_value)),
-        ("publish_cmd", (node, command_name, command_value)),
-        ("publish_node_cmd", (node, command_name, command_value)),
-    ]
-
-    for method_name, args in command_methods:
-        method = getattr(gateway_obj, method_name, None)
-
-        if not callable(method):
-            continue
-
-        try:
-            method(*args)
-            dispatch = {
-                "dispatch": "gateway",
-                "method": method_name,
-            }
-            break
-
-        except TypeError:
-            continue
-
-        except Exception as exc:
-            dispatch = {
-                "dispatch": "failed",
-                "method": method_name,
-                "error": str(exc),
-            }
-            break
+    if schedule is None:
+        return {
+            "status": "error",
+            "message": "Failed to create schedule"
+        }
 
     return {
         "status": "ok",
-        "gateway": gateway,
-        "node": node,
-        "sensor": sensor,
-        "min_value": min_v,
-        "max_value": max_v,
-        "warning": getattr(node_obj, "warning", None),
-        "dispatch": dispatch,
+        "schedule": schedule,
     }
-
-
 # ============================================================
-# DISPATCHER CHÍNH
+# MAIN DISPATCHER
 # ============================================================
 
 def execute_tool(
@@ -1169,15 +1145,18 @@ def execute_tool(
     arguments: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Hàm trung tâm để gọi tool theo tên.
+    Execute one LLM tool by name.
 
-    Tham số:
-    - system: object chính đang chứa gateways/gateways_sim.
-    - tool_name: tên tool LLM muốn gọi.
-    - arguments: tham số LLM truyền vào.
+    Flow tiếng Việt:
+    1. Nhận tool_name từ LLM.
+    2. Nhận arguments do LLM truyền vào.
+    3. So sánh tool_name với danh sách tool hỗ trợ.
+    4. Gọi đúng function tương ứng.
+    5. Nếu tool không tồn tại thì trả lỗi Unknown tool.
 
-    Hàm này không xử lý logic chi tiết.
-    Nó chỉ chuyển tiếp sang đúng hàm chính phía trên.
+    Lưu ý:
+    - Dispatcher không xử lý logic chi tiết.
+    - Logic chi tiết nằm ở từng tool phía trên.
     """
 
     arguments = arguments or {}
@@ -1203,7 +1182,7 @@ def execute_tool(
             date=arguments.get("date"),
             start_ts=arguments.get("start_ts"),
             end_ts=arguments.get("end_ts"),
-            limit=arguments.get("limit", 100),
+            limit=arguments.get("limit", DEFAULT_HISTORY_LIMIT),
         )
 
     if tool_name == "write_node_actuator":
@@ -1215,14 +1194,25 @@ def execute_tool(
             value=arguments["value"],
         )
 
-    if tool_name == "set_node_limit":
-        return set_node_limit(
+    if tool_name == "write_sim_node":
+        return write_sim_node(
             system=system,
             gateway=arguments["gateway"],
             node=arguments["node"],
-            sensor=arguments["sensor"],
-            min_value=arguments["min_value"],
-            max_value=arguments["max_value"],
+            tag=arguments["tag"],
+            value=arguments["value"],
+        )
+
+    if tool_name == "create_write_schedule":
+        print("CREATE SCHEDULE ARGS =", arguments)
+        return create_write_schedule_tool(
+            gateway=arguments["gateway"],
+            node=arguments["node"],
+            type_=arguments["type_"],
+            tag=arguments["tag"],
+            value=arguments["value"],
+            run_at=arguments["run_at"],
+            daily=arguments.get("daily", False),
         )
 
     return {

@@ -1,13 +1,23 @@
-from fastapi import APIRouter, Request, HTTPException
 import asyncio
-from fastapi import WebSocket
-from fastapi import APIRouter, Query
-from typing import Optional
+
 from fastapi.responses import StreamingResponse
 from io import BytesIO
 from openpyxl import Workbook
 import json
 from datetime import datetime
+from typing import Optional, Annotated
+
+from fastapi import (
+    APIRouter,
+    Request,
+    HTTPException,
+    WebSocket,
+    Query,
+    Depends,
+)
+
+from app.core.deps import require_roles
+from app.models.schemas import User
 
 from app.scada.node_db import (
     query_node_logs,
@@ -20,7 +30,10 @@ from app.scada.node_db import (
 )
 
 router = APIRouter(prefix="/scada", tags=["scada"])
-
+ScadaWriteUser = Annotated[
+    User,
+    Depends(require_roles("admin", "staff")),
+]
 @router.get("/gateways/{gw}/nodes/{node}")
 def get_node(gw: str, node: str, request: Request):
     root = request.app.state.root
@@ -36,7 +49,7 @@ def get_node(gw: str, node: str, request: Request):
     }
 
 @router.post("/gateways/{gw}/nodes/{node}/write")
-def write_node(gw: str, node: str, tag: str, value: float, request: Request):
+def write_node(gw: str, node: str, tag: str, value: float, request: Request, current_user: ScadaWriteUser):
     root = request.app.state.root
 
     gateway = root.find_gateway(gw)
@@ -81,7 +94,7 @@ def get_node_sim(gw: str, node: str, request: Request):
     }
 
 @router.post("/sim/gateways/{gw}/nodes/{node}/write")
-def write_node_sim(gw: str, node: str, tag: str, value: float, request: Request):
+def write_node_sim(gw: str, node: str, tag: str, value: float, request: Request, current_user: ScadaWriteUser):
     root = request.app.state.root
 
     gateway = root.find_gateway_sim(gw)
@@ -188,6 +201,7 @@ def get_node_logs(
 
 @router.delete("/logs")
 def delete_logs(
+    current_user: ScadaWriteUser,
     gateway: Optional[str] = None,
     node: Optional[str] = None,
     type: Optional[str] = Query(None, description="real / simulation"),
@@ -195,6 +209,7 @@ def delete_logs(
     recent_minutes: Optional[int] = None,
     start_ts: Optional[float] = None,
     end_ts: Optional[float] = None,
+
 ):
     """
     Xóa log theo điều kiện.
@@ -226,7 +241,7 @@ def delete_logs(
 
 
 @router.delete("/logs/all")
-def delete_logs_all():
+def delete_logs_all(current_user: ScadaWriteUser,):
     deleted = delete_all_node_logs()
 
     return {
@@ -295,9 +310,9 @@ def export_logs_xlsx(
     headers = [
         "ID", "Gateway", "Node", "Type",
         "Date", "Time",
-        "Temp", "Hum", "CO", "PM1", "PM2.5", "PM10", "RSSI", "SNR",
-        "Fan", "Relay1", "Power",
-        "Troom", "Tout", "Tset", "Error", "Control",
+        "Temperature", "Humidity", "CO", "PM1", "PM2.5", "PM10", "RSSI", "SNR",
+        "Relay1", "Relay2", "Motor1_pwm", "Motor2_pwm",
+        "TZone", "Tout", "Tset", "Error", "Control",
         "Chiller Mode", "Chiller Speed", "Chiller Set", "Chiller Run", "Chiller Fault",
         "Heater Mode", "Heater Speed", "Heater Set", "Heater Run", "Heater Fault",
         "Warning", "Alive", "Seq",
@@ -344,9 +359,10 @@ def export_logs_xlsx(
             telemetry.get("rssi"),
             telemetry.get("snr"),
 
-            actuator.get("fan"),
             actuator.get("relay1"),
-            actuator.get("power"),
+            actuator.get("relay2"),
+            actuator.get("motor1_pwm"),
+            actuator.get("motor2_pwm"),
 
             telemetry.get("temp") if r.get("type") == "simulation" else None,
             telemetry.get("tout"),

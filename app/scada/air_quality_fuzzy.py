@@ -91,7 +91,11 @@ def aqi_label(aqi):
     elif aqi <= 100:
         return "Moderate"
     elif aqi <= 150:
+        return "Poor"
+    elif aqi <= 200:
         return "Bad"
+    elif aqi <= 300:
+        return "Very Bad"
     else:
         return "Dangerous"
 
@@ -134,13 +138,13 @@ def calculate_aqi(pm25, pm10, co):
 
 # LABEL FUNCTIONS
 def comfort_label(x):
-    if x <= -0.75:
+    if x <= 15:
         return "Very Bad"
-    elif x < -0.25:
+    elif x < 35:
         return "Bad"
-    elif x < 0.25:
+    elif x < 55:
         return "Moderate"
-    elif x < 0.75:
+    elif x < 75:
         return "Good"
     else:
         return "Very Good"
@@ -170,9 +174,9 @@ def fuzzy_comfort(temp, hum):
     # ----------------------------
     temp_very_cold = trapmf(temp, -50, -50, 15, 18)
     temp_cold      = trapmf(temp, 15, 18, 21, 22)
-    temp_mild      = trapmf(temp, 20, 22, 26, 28)
-    temp_warm      = trapmf(temp, 26, 28, 30, 32)
-    temp_hot       = trapmf(temp, 30, 32, 60, 60)
+    temp_mild = trapmf(temp, 20, 22, 27, 30)
+    temp_warm = trapmf(temp, 27, 30, 33, 35)
+    temp_hot = trapmf(temp, 33, 35, 60, 60)
 
     # ----------------------------
     # Membership Humidity
@@ -230,10 +234,13 @@ def fuzzy_comfort(temp, hum):
     ]
 
     # Nếu không luật nào kích hoạt, thì default = Moderate
-    score = defuzzy_weighted(rules, default=0.0)
+    score_raw = defuzzy_weighted(rules, default=0.0)
+
+    # [-1,1] -> [0,100]
+    score = ((score_raw + 1.0) / 2.0) * 100.0
 
     return {
-        "comfort_score": round(score, 3),
+        "comfort_score": round(score, 1),
         "comfort": comfort_label(score),
     }
 

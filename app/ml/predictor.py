@@ -5,11 +5,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
 try:
     from tensorflow.keras.models import load_model
     TENSORFLOW_AVAILABLE = True
 except Exception:
     TENSORFLOW_AVAILABLE = False
+
 
 class NodeMLPredictor:
     VALUE_COLS = ["pm1", "pm25", "pm10", "co", "temp", "hum"]
@@ -20,7 +22,6 @@ class NodeMLPredictor:
         self.model_dir = Path(model_root) / node_name
         self.model_dir.mkdir(parents=True, exist_ok=True)
 
-
     def get_forecast_model_type(self) -> str:
         model_type = self.load_pickle("forecast_model_type.pkl")
 
@@ -28,6 +29,23 @@ class NodeMLPredictor:
             return "xgboost"
 
         return str(model_type)
+
+    def get_target_columns(self):
+        target_columns = self.load_pickle("target_columns.pkl")
+
+        if target_columns is None:
+            target_columns = [f"{col}_t1" for col in self.VALUE_COLS]
+
+        target_columns = list(target_columns)
+
+        # Hỗ trợ model cũ nếu target_columns.pkl đang lưu ["pm1", "pm25", ...]
+        old_format = all("_" not in str(col) for col in target_columns)
+
+        if old_format:
+            target_columns = [f"{col}_t1" for col in target_columns]
+
+        return target_columns
+
     def build_lstm_predict_input(self, df: pd.DataFrame, lags: int = 5):
         """
         Tạo input cho LSTM:
@@ -71,8 +89,8 @@ class NodeMLPredictor:
 
     def model_exists(self) -> bool:
         if not (
-                (self.model_dir / "feature_columns.pkl").exists()
-                and (self.model_dir / "target_columns.pkl").exists()
+            (self.model_dir / "feature_columns.pkl").exists()
+            and (self.model_dir / "target_columns.pkl").exists()
         ):
             return False
 
@@ -80,9 +98,9 @@ class NodeMLPredictor:
 
         if model_type == "lstm":
             return (
-                    (self.model_dir / "lstm_model.keras").exists()
-                    and (self.model_dir / "lstm_x_scaler.pkl").exists()
-                    and (self.model_dir / "lstm_y_scaler.pkl").exists()
+                (self.model_dir / "lstm_model.keras").exists()
+                and (self.model_dir / "lstm_x_scaler.pkl").exists()
+                and (self.model_dir / "lstm_y_scaler.pkl").exists()
             )
 
         return (self.model_dir / "forecast_model.pkl").exists()
@@ -228,11 +246,7 @@ class NodeMLPredictor:
             }
 
         model_type = self.get_forecast_model_type()
-
-        target_columns = self.load_pickle("target_columns.pkl")
-
-        if target_columns is None:
-            target_columns = ["pm1", "pm25", "pm10", "co", "temp", "hum"]
+        target_columns = self.get_target_columns()
 
         try:
             if model_type == "lstm":
@@ -274,6 +288,9 @@ class NodeMLPredictor:
             "forecast_model_type": model_type,
         }
 
+        if y_pred.ndim == 1:
+            y_pred = y_pred.reshape(1, -1)
+
         if y_pred.shape[1] != len(target_columns):
             return {
                 "status": "model_mismatch",
@@ -286,8 +303,9 @@ class NodeMLPredictor:
             }
 
         for i, col in enumerate(target_columns):
-            # result[f"{col}_t1_pred"] = float(y_pred[0][i])
-            result[f"{col}_t1_pred"] = round(float(y_pred[0][i]), 2)
+            # col đã có dạng pm25_t1, pm25_30m, pm25_60m, ...
+            # nên key output sẽ là pm25_t1_pred, pm25_30m_pred, ...
+            result[f"{col}_pred"] = round(float(y_pred[0][i]), 2)
 
         return result
 
@@ -306,6 +324,8 @@ class NodeMLPredictor:
         if iso_model is not None:
             anomaly = bool(iso_model.predict(X_pred)[0] == -1)
 
+        # Risk/trend/warning vẫn chỉ dùng t1 như cũ.
+        # Các key *_30m_pred -> *_180m_pred chỉ để hiển thị forecast, không dùng ở đây.
         pm25_pred = base.get("pm25_t1_pred", 0)
         pm10_pred = base.get("pm10_t1_pred", 0)
         co_pred = base.get("co_t1_pred", 0)
@@ -313,21 +333,21 @@ class NodeMLPredictor:
         hum_pred = base.get("hum_t1_pred", 0)
 
         if (
-                pm25_pred > 75
-                or pm10_pred > 150
-                or co_pred > 20
-                or temp_pred > 45
-                or hum_pred > 85
+            pm25_pred > 75
+            or pm10_pred > 150
+            or co_pred > 20
+            or temp_pred > 45
+            or hum_pred > 85
         ):
             risk_level = "high"
             risk_prob = 0.90
 
         elif (
-                pm25_pred > 55
-                or pm10_pred > 100
-                or co_pred > 30
-                or temp_pred > 38
-                or hum_pred > 80
+            pm25_pred > 55
+            or pm10_pred > 100
+            or co_pred > 30
+            or temp_pred > 38
+            or hum_pred > 80
         ):
             risk_level = "medium"
             risk_prob = 0.60

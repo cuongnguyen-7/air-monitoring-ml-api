@@ -15,6 +15,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
 from xgboost import XGBRegressor
+
 try:
     from tensorflow.keras.models import Sequential
     from tensorflow.keras.layers import LSTM, Dense, Dropout
@@ -23,12 +24,24 @@ try:
 except Exception:
     TENSORFLOW_AVAILABLE = False
 
+
 class NodeMLTrainer:
     # Các giá trị dùng làm input hiện tại + lag
     VALUE_COLS = ["pm1", "pm25", "pm10", "co", "temp", "hum"]
 
-    # Các giá trị muốn forecast ở t+1
+    # Các giá trị muốn forecast
     TARGET_COLS = ["pm1", "pm25", "pm10", "co", "temp", "hum"]
+
+    # t1 vẫn giữ riêng để dùng cho trend/risk/warning như cũ.
+    # Các horizon này chỉ dùng để dự báo giá trị hiển thị thêm.
+    FORECAST_HORIZONS = {
+        "30m": 1,
+        "60m": 2,
+        "90m": 3,
+        "120m": 4,
+        "150m": 5,
+        "180m": 6,
+    }
 
     # Feature thời gian
     TIME_COLS = ["hour", "minute", "day_of_week", "dt_seconds", "is_gap"]
@@ -67,6 +80,21 @@ class NodeMLTrainer:
 
         with open(self.state_path, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+
+    def get_t1_target_names(self):
+        return [f"{col}_t1" for col in self.TARGET_COLS]
+
+    def get_horizon_target_names(self):
+        names = []
+
+        for horizon_name in self.FORECAST_HORIZONS.keys():
+            for col in self.TARGET_COLS:
+                names.append(f"{col}_{horizon_name}")
+
+        return names
+
+    def get_all_target_names(self):
+        return self.get_t1_target_names() + self.get_horizon_target_names()
 
     def prepare_df(self, df: pd.DataFrame, max_gap_seconds: float = 60.0) -> pd.DataFrame:
         df = df.copy()
@@ -157,22 +185,28 @@ class NodeMLTrainer:
         base_cols = self.VALUE_COLS + self.TIME_COLS + ["segment_id"]
         df2 = pd.concat([df[base_cols], lag_df], axis=1)
 
-        # Target t+1 cũng phải nằm trong cùng segment
+        # Target phải nằm trong cùng segment.
         grouped2 = df2.groupby("segment_id", group_keys=False)
 
+        # Target t1: giữ để dùng cho trend, risk, warning như cũ
         for col in self.TARGET_COLS:
-            df2[f"{col}_t1"] = grouped[col].shift(-1)
+            df2[f"{col}_t1"] = grouped2[col].shift(-1)
+
+        # Target forecast nhiều mốc: chỉ dùng để hiển thị giá trị dự báo
+        for horizon_name, step in self.FORECAST_HORIZONS.items():
+            for col in self.TARGET_COLS:
+                df2[f"{col}_{horizon_name}"] = grouped2[col].shift(-step)
+
+        target_names = self.get_all_target_names()
 
         df2 = df2.dropna().reset_index(drop=True)
-
-        target_names = [f"{c}_t1" for c in self.TARGET_COLS]
 
         X = df2.drop(columns=target_names + ["segment_id"])
         y = df2[target_names]
 
         return X, y, df2
 
-    def calc_forecast_metrics(self, y_true, y_pred):
+    def calc_forecast_metrics(self, y_true, y_pred, target_names):
         """
         Tính MAE/RMSE cho từng output và trung bình toàn bộ output.
         """
@@ -182,7 +216,7 @@ class NodeMLTrainer:
         mae_list = []
         rmse_list = []
 
-        for i, col in enumerate(self.TARGET_COLS):
+        for i, col in enumerate(target_names):
             mae = mean_absolute_error(y_true[:, i], y_pred[:, i])
             rmse = np.sqrt(mean_squared_error(y_true[:, i], y_pred[:, i]))
 
@@ -229,9 +263,9 @@ class NodeMLTrainer:
 
         return X_seq, y_arr
 
-    def train_lstm_model(self, X_train, X_test, y_train, y_test, lags: int):
+    def train_lstm_model(self, X_train, X_test, y_train, y_test, lags: int, target_names):
         """
-        Train LSTM
+        Train LSTM.
         Nếu không có TensorFlow hoặc dữ liệu quá ít thì trả về None.
         """
 
@@ -272,7 +306,7 @@ class NodeMLTrainer:
         model.add(Input(shape=(n_steps, n_features)))
         model.add(LSTM(32))
         model.add(Dropout(0.1))
-        model.add(Dense(len(self.TARGET_COLS)))
+        model.add(Dense(y_train.shape[1]))
 
         model.compile(
             optimizer="adam",
@@ -303,6 +337,7 @@ class NodeMLTrainer:
         metrics = self.calc_forecast_metrics(
             y_true=y_arr_test,
             y_pred=y_pred,
+            target_names=target_names,
         )
 
         return {
@@ -352,6 +387,9 @@ class NodeMLTrainer:
 
         X, y, full_df = self.build_features(df, lags=lags)
 
+        target_names = list(y.columns)
+        t1_target_names = self.get_t1_target_names()
+
         # 60 raw samples với lag=5 thường còn khoảng 54 feature rows.
         # Nếu gap nhiều thì có thể còn ít hơn.
         if len(X) < 20:
@@ -395,6 +433,7 @@ class NodeMLTrainer:
         xgb_metrics = self.calc_forecast_metrics(
             y_true=y_test.values,
             y_pred=xgb_pred,
+            target_names=target_names,
         )
 
         # ===================== LSTM FORECAST =====================
@@ -405,6 +444,7 @@ class NodeMLTrainer:
             y_train=y_train,
             y_test=y_test,
             lags=lags,
+            target_names=target_names,
         )
 
         if lstm_result is not None:
@@ -426,14 +466,22 @@ class NodeMLTrainer:
             y_pred = xgb_pred
             metrics = xgb_metrics
 
-        # Residual anomaly
-        residual = np.abs(y_test.values - y_pred)
+        # ===================== ANOMALY CHỈ DÙNG T1 =====================
+        # Các output 30m -> 180m chỉ để forecast giá trị hiển thị,
+        # không đưa vào residual anomaly/risk/warning.
+
+        t1_indices = [target_names.index(col) for col in t1_target_names]
+
+        y_test_t1 = y_test[t1_target_names].values
+        y_pred_t1 = y_pred[:, t1_indices]
+
+        residual = np.abs(y_test_t1 - y_pred_t1)
         residual_score = np.linalg.norm(residual, axis=1)
 
         threshold = np.percentile(residual_score, 95)
         residual_anomaly = residual_score > threshold
 
-        # Isolation Forest anomaly
+        # Isolation Forest anomaly vẫn dùng input feature hiện tại + lag như cũ
         iso = IsolationForest(
             contamination=0.02,
             random_state=42,
@@ -445,6 +493,7 @@ class NodeMLTrainer:
 
         final_anomaly = residual_anomaly | iso_anomaly
 
+        # Risk label vẫn chỉ dựa trên t1 như cũ
         pm1_next = y_test["pm1_t1"].values
         pm25_next = y_test["pm25_t1"].values
         pm10_next = y_test["pm10_t1"].values
@@ -453,11 +502,11 @@ class NodeMLTrainer:
         hum_next = y_test["hum_t1"].values
 
         risk_label = (
-                (pm25_next > 75)
-                | (pm10_next > 150)
-                | (co_next > 80)
-                | (temp_next > 45)
-                | (hum_next > 85)
+            (pm25_next > 75)
+            | (pm10_next > 150)
+            | (co_next > 80)
+            | (temp_next > 45)
+            | (hum_next > 85)
         ).astype(int)
 
         X_log = X_test.copy()
@@ -512,11 +561,16 @@ class NodeMLTrainer:
         with open(self.model_dir / "feature_columns.pkl", "wb") as f:
             pickle.dump(feature_columns, f)
 
+        # Quan trọng: phải lưu đúng toàn bộ target thật của model.
+        # Không được lưu self.TARGET_COLS vì model bây giờ có nhiều output hơn 6 cột.
         with open(self.model_dir / "target_columns.pkl", "wb") as f:
-            pickle.dump(self.TARGET_COLS, f)
+            pickle.dump(target_names, f)
 
         with open(self.model_dir / "logistic_columns.pkl", "wb") as f:
             pickle.dump(logistic_columns, f)
+
+        with open(self.model_dir / "forecast_horizons.pkl", "wb") as f:
+            pickle.dump(self.FORECAST_HORIZONS, f)
 
         return {
             "status": "trained",
@@ -532,6 +586,8 @@ class NodeMLTrainer:
             "feature_rows": int(len(X)),
             "samples_train": int(len(X_train)),
             "samples_test": int(len(X_test)),
+            "target_count": int(len(target_names)),
+            "target_columns": target_names,
             "anomaly_count": int(np.sum(final_anomaly)),
             "n_estimators": n_estimators,
             "max_depth": max_depth,

@@ -17,7 +17,7 @@ class NodeDBLogger:
     def __init__(
         self,
         root,
-        interval: float = 5.0,
+        interval: float = 30.0,
 
         # ML CONFIG
         ml_enabled: bool = True,
@@ -28,8 +28,8 @@ class NodeDBLogger:
         ml_min_samples: int = 60,
         ml_retrain_every: int = 60,
 
-        # Mỗi lần train chỉ dùng tối đa 1000 mẫu gần nhất.
-        ml_train_window: int = 1000,
+        # Mỗi lần train chỉ dùng tối đa 3000 mẫu gần nhất.
+        ml_train_window: int = 3000,
 
         # Nếu khoảng cách 2 mẫu > 60s thì cắt segment.
         ml_max_gap_seconds: float = 60.0,
@@ -228,7 +228,7 @@ class NodeDBLogger:
                         pred=pred,
                     )
 
-                print(f"[ML:{gateway}/{node}/{type_}] PRED {pred}")
+                # print(f"[ML:{gateway}/{node}/{type_}] PRED {pred}")
 
         except Exception as e:
             print(f"[ML:{gateway}/{node}/{type_}] skipped: {e}")
@@ -244,7 +244,28 @@ class NodeDBLogger:
                 "risk_prob": None,
                 "anomaly": None,
                 "items": [],
+                "forecast_horizons": [],
             }
+
+        def safe_float(value, default=0.0):
+            try:
+                if value is None:
+                    return default
+                return float(value)
+            except Exception:
+                return default
+
+        def get_trend(current, predicted):
+            delta = safe_float(predicted) - safe_float(current)
+
+            if abs(delta) < 0.5:
+                trend = "stable"
+            elif delta > 0:
+                trend = "up"
+            else:
+                trend = "down"
+
+            return round(delta, 2), trend
 
         fields = [
             ("pm25", node_obj.pm25, pred.get("pm25_t1_pred")),
@@ -261,22 +282,55 @@ class NodeDBLogger:
             if predicted is None:
                 continue
 
-            delta = float(predicted) - float(current)
-
-            if abs(delta) < 0.5:
-                trend = "stable"
-            elif delta > 0:
-                trend = "up"
-            else:
-                trend = "down"
+            delta, trend = get_trend(current, predicted)
 
             items.append({
                 "key": key,
-                "current": round(float(current), 2),
-                "predicted": round(float(predicted), 2),
-                "delta": round(delta, 2),
+                "current": round(safe_float(current), 2),
+                "predicted": round(safe_float(predicted), 2),
+                "delta": delta,
                 "trend": trend,
             })
+
+        horizons = ["30m", "60m", "90m", "120m", "150m", "180m"]
+
+        horizon_fields = [
+            ("pm25", node_obj.pm25),
+            ("pm10", node_obj.pm10),
+            ("co", node_obj.co),
+            ("temp", node_obj.temp),
+            ("hum", node_obj.hum),
+            ("pm1", node_obj.pm1),
+        ]
+
+        forecast_horizons = []
+
+        for horizon in horizons:
+            horizon_items = []
+
+            for key, current in horizon_fields:
+                pred_key = f"{key}_{horizon}_pred"
+                predicted = pred.get(pred_key)
+
+                if predicted is None:
+                    continue
+
+                delta, trend = get_trend(current, predicted)
+
+                horizon_items.append({
+                    "key": key,
+                    "current": round(safe_float(current), 2),
+                    "predicted": round(safe_float(predicted), 2),
+                    "delta": delta,
+                    "trend": trend,
+                })
+
+            if horizon_items:
+                forecast_horizons.append({
+                    "horizon": horizon,
+                    "label": horizon,
+                    "items": horizon_items,
+                })
 
         risk_level = pred.get("risk_level", "unknown")
         anomaly = pred.get("anomaly")
@@ -301,4 +355,5 @@ class NodeDBLogger:
             "risk_prob": pred.get("risk_prob"),
             "anomaly": anomaly,
             "items": items,
+            "forecast_horizons": forecast_horizons,
         }

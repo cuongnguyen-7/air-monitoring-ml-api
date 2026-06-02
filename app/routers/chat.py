@@ -23,8 +23,8 @@ from app.services.chat_service import (
 from app.llm.tool_executor import (
     run_with_tools,
     detect_output_mode_from_query,
-    HTML_RULES,
-    MARKDOWN_RULES,
+    HTML_OUTPUT_RULES,
+    MARKDOWN_OUTPUT_RULES,
 )
 
 # ============================================================
@@ -115,9 +115,9 @@ def get_output_rules(output_mode: str) -> str:
     - Ở router chỉ truyền luật format HTML/Markdown.
     """
     if output_mode == "html":
-        return HTML_RULES
+        return HTML_OUTPUT_RULES
 
-    return MARKDOWN_RULES
+    return MARKDOWN_OUTPUT_RULES
 
 
 def build_user_message(query: str) -> dict[str, Any]:

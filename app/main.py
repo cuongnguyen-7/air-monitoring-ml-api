@@ -4,17 +4,14 @@ from fastapi.responses import RedirectResponse
 from app.routers import auth, admin, staff, customer, guest, chat, scada
 from app.core.config import settings
 from app.scada.scada import SCADA
-
 from app.scada.node import Node
 from app.scada.gateway import Gateway
-
 from app.scada.gateway_sim import GatewaySim
 from app.scada.node_sim import NodeSim
-
 from app.scada.node_db import init_node_db
 from app.scada.node_logger import NodeDBLogger
-
-
+from app.routers.ai_analysis import router as ai_analysis_router
+from app.routers.write_schedule_api import register_scada_write_schedule
 
 app = FastAPI(title="AI Server")
 app.add_middleware(
@@ -26,6 +23,7 @@ app.add_middleware(
 )
 root = SCADA()
 init_node_db()
+register_scada_write_schedule(app)
 app.state.root = root
 
 node_logger = NodeDBLogger(root, interval=5.0)  # 5s/lần
@@ -35,7 +33,10 @@ app.state.node_logger = node_logger
 
 gateway_1 = Gateway(
     name="gateway_01",
-    broker="192.168.10.1",
+    brokers=[
+        "192.168.10.1",     # Ethernet
+        "192.168.137.1"     # WiFi hotspot
+    ],
     port=1883,
     parent=root
 )
@@ -91,6 +92,7 @@ app.include_router(customer.router)
 app.include_router(guest.router)
 app.include_router(chat.router)
 app.include_router(scada.router)
+app.include_router(ai_analysis_router)
 
 @app.get("/")
 def root():

@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import datetime
 from app.scada.history import HistoryBuffer
 from app.scada.air_quality_fuzzy import evaluate_air_quality
 from app.ml.predictor import NodeMLPredictor
@@ -9,11 +10,8 @@ class Node:
         self.name = name
         self.sensor_data_topic = sensor_data_topic
         self.status_data_topic = status_data_topic
-
         self.cmd_topic = cmd_topic
-
         self.valid=0
-
         # telemetry
         self.temp = 0.0
         self.hum = 0.0
@@ -25,7 +23,6 @@ class Node:
         self.rssi=0.0
         self.snr=0.0
         self.update_flag=0
-
         # meta
         self.ts = ""
         self.ts_unix = 0
@@ -40,7 +37,7 @@ class Node:
         self.motor2_pwm = 0
         self.mode = 0
         self.error =0
-
+        self.sampling_rate = 200  # ms
         # LIMITS
         self.limit_temp_max = 60
         self.limit_temp_min = -10
@@ -55,7 +52,7 @@ class Node:
         self.limit_pm10_max = 600
         self.limit_pm10_min = 0
         self.limit_rssi_max = 0
-        self.limit_rssi_min = -120
+        self.limit_rssi_min = -130
         self.limit_snr_max = 20
         self.limit_snr_min = -20
 
@@ -97,6 +94,14 @@ class Node:
             "items": [],
         }
 
+        self.command_queue = []
+        self.current_cmd = None
+        self.cmd_timeout_sec = 10
+
+        # command pending
+        self.pending_cmds = []
+        self.pending_count = 0
+
     def update_status_from_mqtt(self, payload: str):
         try:
             msg = json.loads(payload)
@@ -109,7 +114,6 @@ class Node:
             print(f"[NODE:{self.name}] Invalid STATUS 'data' field")
             return
 
-        # chỉ update relay + motor pwm
         if "relay1" in data:
             self.relay1 = int(data["relay1"])
 
@@ -128,6 +132,9 @@ class Node:
         if "error" in data:
             self.error = int(data["error"])
 
+        if "sampling_rate" in data:
+            self.sampling_rate = int(data["sampling_rate"])
+
         self.last_update = time.time()
 
         print(
@@ -136,7 +143,9 @@ class Node:
             f"relay2={self.relay2} "
             f"motor1_pwm={self.motor1_pwm} "
             f"motor2_pwm={self.motor2_pwm} "
+            f"sampling_rate={self.sampling_rate} "
         )
+        self.check_current_cmd_success()
 
 
     def update_from_mqtt(self, payload: str):
@@ -187,20 +196,6 @@ class Node:
             timestamp=self.last_update,
         )
 
-        print(
-            f"[NODE:{self.name}] "
-            f"temp={self.temp:.1f} "
-            f"hum={self.hum:.1f} "
-            f"co={self.co:.1f} "
-            f"pm1={self.pm1:.1f} "
-            f"pm25={self.pm25:.1f} "
-            f"pm10={self.pm10:.1f} "
-            f"rssi={self.rssi:.1f} "
-            f"snr={self.snr:.1f} "
-            f"update_flag={self.update_flag} "
-            f"seq={self.seq}"
-        )
-
         self.calculate_air_quality()
 
     def handle_cmd(self, payload: str):
@@ -213,42 +208,163 @@ class Node:
         name = cmd.get("name")
         value = cmd.get("value")
 
-        if name is not None:
+        if name is None:
+            return
 
-            # set actuator
-            if name == "relay1":
-                self.relay1 = int(value)
-                print(f"[NODE:{self.name}] CMD relay1={self.relay1}")
+        if name in ["relay1", "relay2", "motor1_pwm", "motor2_pwm", "mode","sampling_rate"]:
+            value = int(value)
 
-            elif name == "relay2":
-                self.relay2 = int(value)
-                print(f"[NODE:{self.name}] CMD relay2={self.relay2}")
+            self.command_queue.append({
+                "name": name,
+                "value": value,
+            })
 
-            elif name == "motor1_pwm":
-                self.motor1_pwm = int(value)
-                print(f"[NODE:{self.name}] CMD motor1_pwm={self.motor1_pwm}")
+            # self.pending_cmds.append({
+            #     "name": name,
+            #     "value": value
+            # })
+            #
+            pending_count = len(self.command_queue) + (1 if self.current_cmd else 0)
 
-            elif name == "motor2_pwm":
-                self.motor2_pwm = int(value)
-                print(f"[NODE:{self.name}] CMD motor2_pwm={self.motor2_pwm}")
-
-            elif name == "mode":
-                self.mode = int(value)
-                print(f"[NODE:{self.name}] CMD mode={self.mode}")
-
-            # ⚡ set LIMIT (ví dụ: limit_temp)
-            elif name.startswith("limit_"):
-                try:
-                    min_v, max_v = value
-                    setattr(self, name, (float(min_v), float(max_v)))
-                    print(f"[NODE:{self.name}] SET {name}={min_v},{max_v}")
-                except:
-                    print(f"[NODE:{self.name}] Invalid limit value")
-
-            else:
-                print(f"[NODE:{self.name}] Unknown CMD name={name}")
+            print(
+                f"[NODE:{self.name}] CMD REQUEST {name}={value}, "
+                f"pending_count={pending_count}"
+            )
 
             return
+
+        # set LIMIT thì vẫn set trực tiếp, vì limit là cấu hình server
+        elif name.startswith("limit_"):
+            try:
+                min_v, max_v = value
+
+                if name == "limit_temp":
+                    self.limit_temp_min = float(min_v)
+                    self.limit_temp_max = float(max_v)
+
+                elif name == "limit_hum":
+                    self.limit_hum_min = float(min_v)
+                    self.limit_hum_max = float(max_v)
+
+                elif name == "limit_co":
+                    self.limit_co_min = float(min_v)
+                    self.limit_co_max = float(max_v)
+
+                elif name == "limit_pm1":
+                    self.limit_pm1_min = float(min_v)
+                    self.limit_pm1_max = float(max_v)
+
+                elif name == "limit_pm25":
+                    self.limit_pm25_min = float(min_v)
+                    self.limit_pm25_max = float(max_v)
+
+                elif name == "limit_pm10":
+                    self.limit_pm10_min = float(min_v)
+                    self.limit_pm10_max = float(max_v)
+
+                print(f"[NODE:{self.name}] SET {name}={min_v},{max_v}")
+
+            except Exception:
+                print(f"[NODE:{self.name}] Invalid limit value")
+
+            return
+
+        else:
+            print(f"[NODE:{self.name}] Unknown CMD name={name}")
+
+    def _check_pending_cmd_success(self):
+        if not self.pending_cmds:
+            self.pending_count = 0
+            return
+
+        cmd = self.pending_cmds[0]
+
+        name = cmd["name"]
+        value = cmd["value"]
+
+        if not hasattr(self, name):
+            return
+
+        current_value = int(getattr(self, name))
+
+        if current_value == int(value):
+            print(f"[NODE:{self.name}] CMD SUCCESS {name}={value}")
+
+            self.pending_cmds.pop(0)
+            self.pending_count = len(self.pending_cmds)
+
+            print(f"[NODE:{self.name}] pending_count={self.pending_count}")
+
+    def check_current_cmd_success(self):
+
+        if self.current_cmd is None:
+            return
+
+        name = self.current_cmd["name"]
+        value = self.current_cmd["value"]
+
+        if not hasattr(self, name):
+            return
+
+        current_value = int(getattr(self, name))
+
+        if current_value == int(value):
+            print(
+                f"[NODE:{self.name}] CMD SUCCESS "
+                f"{name}={value}"
+            )
+
+            self.current_cmd = None
+
+    def process_command_queue(self, mqtt_client):
+
+        # đang chờ ACK / trạng thái đạt / timeout
+        if self.current_cmd is not None:
+            elapsed = time.time() - self.current_cmd["ts"]
+
+            if elapsed > self.cmd_timeout_sec:
+                print(
+                    f"[NODE:{self.name}] CMD TIMEOUT "
+                    f"{self.current_cmd['name']}={self.current_cmd['value']}"
+                )
+                self.current_cmd = None
+
+            return
+
+        # không có cmd nào đang chờ
+        if not self.command_queue:
+            return
+
+        # lấy cmd đầu queue
+        cmd = self.command_queue.pop(0)
+        cmd["ts"] = time.time()
+        self.current_cmd = cmd
+
+        payload = json.dumps({
+            "name": cmd["name"],
+            "value": cmd["value"]
+        })
+
+        mqtt_client.publish(self.cmd_topic, payload)
+
+        print(
+            f"[NODE:{self.name}] SEND CMD "
+            f"{cmd['name']}={cmd['value']}"
+        )
+
+        # Nếu trạng thái hiện tại đã đúng rồi thì coi như success luôn
+        name = cmd["name"]
+        value = cmd["value"]
+
+        if hasattr(self, name):
+            current_value = int(getattr(self, name))
+
+            if current_value == int(value):
+                print(
+                    f"[NODE:{self.name}] CMD ALREADY DONE "
+                    f"{name}={value}"
+                )
+                self.current_cmd = None
 
     def to_dict_for_db(self):
         now = time.time()
@@ -274,6 +390,7 @@ class Node:
                 "relay2": self.relay2,
                 "motor1_pwm": self.motor1_pwm,
                 "motor2_pwm": self.motor2_pwm,
+                "sampling_rate": self.sampling_rate,
             },
 
             "meta": {
@@ -309,6 +426,7 @@ class Node:
             "type": "real",
             "name": self.name,
             "ts": self.ts_unix or now,
+            "ts_iso": datetime.now().isoformat(),
             "telemetry": {
                 "temp": self.temp,
                 "hum": self.hum,
@@ -321,10 +439,13 @@ class Node:
             },
 
             "actuator": {
+                "mode": self.mode,
+                "error": self.error,
                 "relay1": self.relay1,
                 "relay2": self.relay2,
                 "motor1_pwm": self.motor1_pwm,
                 "motor2_pwm": self.motor2_pwm,
+                "sampling_rate": self.sampling_rate,
             },
 
             "meta": {

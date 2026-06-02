@@ -19,3 +19,9 @@ env/
 *.log
 
 test/
+
+*.db
+*.sqlite
+*.sqlite3
+
+db_vaccum.py
